@@ -8,6 +8,15 @@ Q := @
 MAKEFLAGS += --no-print-directory
 endif
 
+# Set toolchain location here
+TOOLCHAIN ?= $(HOME)/.local/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin
+export PATH := $(TOOLCHAIN):$(PATH)
+
+# Check for correct toolchain
+ifeq ($(wildcard $(TOOLCHAIN)/arm-none-eabi-gcc),)
+$(error Arm toolchain not found in $(TOOLCHAIN), see README)
+endif
+
 CC := arm-none-eabi-gcc
 
 MCU_FLAGS := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard

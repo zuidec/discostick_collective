@@ -1,5 +1,13 @@
 # Makefile
 
+V ?= 0
+ifeq ($(V),1)
+Q :=
+else
+Q := @
+MAKEFLAGS += --no-print-directory
+endif
+
 CC := arm-none-eabi-gcc
 
 MCU_FLAGS := -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard
@@ -116,50 +124,72 @@ LDSCRIPT := STM32F407VETX_FLASH.ld
 ELF      := $(BUILD_DIR)/discostick_collective.elf
 MAP      := $(BUILD_DIR)/discostick_collective.map
 
-.PHONY: all discostick_common list-objects clean
-all: $(ELF)
+# Capacities from STM32F407VETX_FLASH.ld -- update here if the target MCU
+# or its memory layout ever changes.
+FLASH_CAPACITY := 524288
+RAM_CAPACITY   := 131072
+
+.PHONY: all discostick_common size list-objects flash compdb clean
+all: size
 
 # Always re-enters the library's own Makefile; whether anything actually
 # recompiles is entirely up to its own .o/.d timestamps.
 discostick_common:
-	$(MAKE) -C $(DISCO_DIR) -f Makefile CC=$(CC) CFLAGS="$(CFLAGS)" BUILD_DIR=$(DISCO_BUILD_DIR)
+	$(Q)$(MAKE) -C $(DISCO_DIR) -f Makefile CC=$(CC) CFLAGS="$(CFLAGS)" BUILD_DIR=$(DISCO_BUILD_DIR)
 
 # --- Pattern rules, one per source group ------------------------------------
 
 $(BUILD_DIR)/core/%.o: Core/Src/%.c | $(BUILD_DIR)/core
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/startup/%.o: Core/Startup/%.s | $(BUILD_DIR)/startup
-	$(CC) $(ASFLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(ASFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/hal/%.o: Drivers/STM32F4xx_HAL_Driver/Src/%.c | $(BUILD_DIR)/hal
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/usb_app/%.o: USB_DEVICE/App/%.c | $(BUILD_DIR)/usb_app
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/usb_target/%.o: USB_DEVICE/Target/%.c | $(BUILD_DIR)/usb_target
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/mw_core/%.o: Middlewares/ST/STM32_USB_Device_Library/Core/Src/%.c | $(BUILD_DIR)/mw_core
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/mw_cdc/%.o: Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Src/%.c | $(BUILD_DIR)/mw_cdc
-	$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
+	$(Q)$(CC) $(TOP_OWNED_FLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD_DIR)/core $(BUILD_DIR)/startup $(BUILD_DIR)/hal $(BUILD_DIR)/usb_app $(BUILD_DIR)/usb_target $(BUILD_DIR)/mw_core $(BUILD_DIR)/mw_cdc:
-	mkdir -p $@
+	$(Q)mkdir -p $@
 
 -include $(ALL_DEPS)
 
 # --- Link --------------------------------------------------------------------
 $(ELF): discostick_common $(ALL_TOP_OBJS)
-	$(CC) -o $@ \
+	$(Q)$(CC) -o $@ \
 		$(ALL_TOP_OBJS) \
 		$(wildcard $(DISCO_BUILD_DIR)/*.o) $(wildcard $(DISCO_BUILD_DIR)/littlefs/*.o) \
 		-mcpu=cortex-m4 -T$(LDSCRIPT) --specs=nosys.specs -Wl,-Map=$(MAP) -Wl,--gc-sections \
 		-static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb \
 		-Wl,--start-group -lc -lm -Wl,--end-group
+
+size: $(ELF)
+	@arm-none-eabi-size -B $(ELF) | tail -n1 | \
+	awk -v flash_cap=$(FLASH_CAPACITY) -v ram_cap=$(RAM_CAPACITY) -v elf=$(ELF) '{ \
+		text=$$1; data=$$2; bss=$$3; \
+		flash_used = text + data; \
+		ram_used   = data + bss; \
+		printf "\n"; \
+		printf "==================== Build Summary ====================\n"; \
+		printf "  Binary : %s\n", elf; \
+		printf "  Flash  : %8d / %8d bytes  (%5.1f%%)\n", flash_used, flash_cap, (flash_used/flash_cap)*100; \
+		printf "  RAM    : %8d / %8d bytes  (%5.1f%%)\n", ram_used, ram_cap, (ram_used/ram_cap)*100; \
+		printf "    .text (code, in flash)        : %8d bytes\n", text; \
+		printf "    .data (initialized, flash+ram): %8d bytes\n", data; \
+		printf "    .bss  (zero-init, ram only)   : %8d bytes\n", bss; \
+		printf "=========================================================\n"; \
+	}'
 
 list-objects:
 	@echo "discostick_common objects:"
@@ -167,5 +197,15 @@ list-objects:
 	@echo "top-level objects:"
 	@for f in $(ALL_TOP_OBJS); do echo "  $$f"; done
 
+flash: all
+	@echo "Flashing device..."
+	STM32_Programmer_CLI -c port=SWD -w $(ELF) -v -rst
+
+compdb:
+	@echo "Performing clean build"
+	$(Q)$(MAKE) clean
+	bear -- $(MAKE) -j20
+
 clean:
-	rm -rf $(BUILD_DIR)
+	@rm -rf $(BUILD_DIR)
+	@echo "Cleaned build directory"

@@ -12,6 +12,7 @@
 *.elf
 *.map
 *.list
+*.bak
 compile_commands.json
 Debug
 build/*

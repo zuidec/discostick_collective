@@ -35,7 +35,9 @@
 #include <string.h>
 
 #include "logger.h"
+//#include "fault_log.h"
 #include "com_packet.h"
+#include "com_port.h"
 #include "stepper.h"
 #include "axis_control.h"
 #include "input_filter.h"
@@ -87,11 +89,20 @@ input_filter_t thrust_filter;
 stepper_handle_t thrust_motor;
 bus_t f_handle;
 spi_bus_ctx_t spi_ctx = { &hspi1, (void*)FLASH_CS_GPIO_Port, (uint16_t)FLASH_CS_Pin, 500 };
-com_packet_t packet1, packet2, packet3, packet4, packet5, packet6;
-com_packet_t *cyclic_cur_packet, *cyclic_prev_packet, *console_cur_packet, *console_prev_packet, *report_packet, *special_packet = (com_packet_t*)NULL;
 static uart_handle_t uart_4,uart_3,uart_2;
 uart_handle_t *uart_cyclic, *uart_log, *uart_console = (uart_handle_t*)NULL;
-uart_port_t cyclic_port, console_port;
+com_port_t cyclic_port, console_port;
+
+//Callback declarations
+com_response_t command_cb(com_packet_t* cmd, com_packet_t* reply); 
+com_port_t* port_addr_cb(com_addr_t addr);
+const com_port_cfg_t cp_config = { 
+    .addr = COM_ADDR_COLL,
+    .get_addr_port = port_addr_cb,
+    .command_cb = command_cb,
+    .receive_cb = NULL
+};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -112,13 +123,9 @@ void init_com_packets(void);
 void init_collective_input(void);
 
 void update_collective_input(void);
-void update_uart_cyclic(void);
-void update_uart_port(uart_port_t*);
 void update_stepper(void);
 
 void send_report(com_addr_t);
-void send_ack(com_addr_t,uart_handle_t*);
-void send_nack(com_addr_t,uart_handle_t*);
 
 void calibration_routine(void);
 void calibrate_axis(axis_calibration_factors_t* cal, volatile uint16_t* adc_buf);
@@ -210,22 +217,12 @@ int main(void)
 
     init_steppers();
     init_filesystem();
+    //fault_log_init();
     init_collective_input();
+    init_com_packets(); 
 
-    cyclic_cur_packet      = &packet1;
-    cyclic_prev_packet     = &packet2;
-    console_cur_packet     = &packet3;
-    console_prev_packet    = &packet4;
-    report_packet          = &packet5;
-    special_packet         = &packet6;
-    init_com_packets();
-
-    console_port.uart = uart_console;
-    console_port.cpacket = console_cur_packet;
-    console_port.lpacket = console_prev_packet;
-    cyclic_port.uart = uart_cyclic;
-    cyclic_port.cpacket = cyclic_cur_packet;
-    cyclic_port.lpacket = cyclic_prev_packet;
+    com_port_init(&console_port, uart_console, &cp_config);
+    com_port_init(&cyclic_port, uart_cyclic, &cp_config);
 
     log_info("%sAll initialization complete, jumping to main program loop",LOG_PREFIX);
     HAL_TIM_Base_Start_IT(&htim11);
@@ -240,8 +237,9 @@ int main(void)
         calibration_routine();
     }
 
-    update_uart_port(&cyclic_port);
-    update_uart_port(&console_port);
+    com_port_update(&cyclic_port);
+    com_port_update(&console_port);
+    uart_update(uart_log);
     update_stepper();
 
     if(IRQ_UART_Flag)  {
@@ -341,6 +339,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)    {
 }
 
 void panic(void)	{
+	//fault_log_flush();
 	uint64_t time = HAL_GetTick();
 	while(1)	{
 		while(HAL_GetTick()-time < 250)	{;;}
@@ -377,14 +376,6 @@ uint32_t crc_cb(uint32_t* buffer, uint32_t size)    {
 void init_com_packets(void) {
     if(false == com_packet_init(COM_ADDR_COLL, crc_cb, HAL_GetTick))   {
         log_error("%sFailed to initialize com packet interface",LOG_PREFIX);
-    }
-    else    {
-        com_packet_clear(cyclic_cur_packet);
-        com_packet_clear(cyclic_prev_packet);
-        com_packet_clear(console_cur_packet);
-        com_packet_clear(console_prev_packet);
-        com_packet_clear(report_packet);
-        com_packet_clear(special_packet);
     }
 }
 
@@ -491,12 +482,85 @@ void update_collective_input(void)  {
     collective_data.report.buttons = (collective_data.report.buttons ^ THRUST_BUTTON_MASK);
 }
 
+com_port_t* port_addr_cb(com_addr_t addr)   {
+    com_port_t* ret = NULL;
+    switch(addr)    {
+        case COM_ADDR_CYCLIC:
+        case COM_ADDR_PEDAL:
+            ret = &cyclic_port;
+            break;
+        case COM_ADDR_CTRL:
+            ret = &console_port;
+            break;
+        default:
+            break;
+    }
+    return ret;
+}
+
+com_response_t command_cb(com_packet_t* command, com_packet_t* reply)  {
+    com_response_t response = COM_RESP_NACK;
+    com_addr_t recv_addr = command->src_addr;
+    switch(com_packet_get_cmd(command)) {
+        case CMD_GET_POS:
+            if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
+                uint8_t pos[sizeof(int16_t)+1] = {0};
+                pos[COM_PACKET_AXIS_OFFSET] = axis_thrust;
+                memcpy(&pos[COM_PACKET_DATA_OFFSET], &collective_data.report.thrust, sizeof(collective_data.report.thrust));
+                com_packet_create_special(reply, recv_addr, COM_PACKET_POS, pos, sizeof(pos));
+                response = COM_RESP_REPLY;
+            }
+            break;
+      case CMD_GET_CAL: 
+            if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)  {
+                uint8_t tmp[sizeof(axis_calibration_factors_t)+1] = {0};
+                tmp[COM_PACKET_AXIS_OFFSET] = axis_thrust;
+                memcpy(&tmp[COM_PACKET_DATA_OFFSET],&thrust_calibrations,sizeof(axis_calibration_factors_t));
+                com_packet_create_special(reply, recv_addr, COM_PACKET_CAL_FACTOR, tmp, sizeof(tmp));
+                response = COM_RESP_REPLY;
+            }
+            break;
+      case CMD_SET_CAL: {
+            int32_t cal_size = command->payload_length  - command->padding - COM_PACKET_CAL_HEADER_SIZE;
+            if(cal_size == (int32_t)sizeof(axis_calibration_factors_t) && command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
+                axis_calibration_factors_t new_cal;
+                memcpy(&new_cal, &command->payload[COM_PACKET_CMD_DATA_OFFSET], sizeof(axis_calibration_factors_t));
+                if(true == verify_calibration(&new_cal))  {
+                    memcpy(&thrust_calibrations, &new_cal, sizeof(axis_calibration_factors_t));
+                    save_calibration(axis_thrust,(uint8_t*)&thrust_calibrations, sizeof(axis_calibration_factors_t));
+                    response = COM_RESP_ACK;
+                }
+            }
+            break;
+      }
+      case CMD_STEP_ON:
+          stepper_master_enable(&thrust_motor);
+          response = COM_RESP_ACK;
+          break;
+      case CMD_STEP_OFF:
+          stepper_master_disable(&thrust_motor);
+          response = COM_RESP_ACK;
+          break;
+      case CMD_GET_DEVS:
+      case CMD_GET_ALPHA:
+      case CMD_SET_ALPHA:
+          //todo
+          //MAKE SURE THIS BECOMES ACK ONCE WRITTEN!!!
+          response = COM_RESP_NACK;
+          break;
+      case CMD_BAD_CMD:
+          break;
+      case CMD_CDR_EN:
+      case CMD_CDR_DS:
+          // No action, just ACK
+          response = COM_RESP_ACK;
+          break;
+    }
+    return response;
+}
+/*
 void update_uart_port(uart_port_t* port) {
-    /*
-     *  This is an ugly nested logic function. I thought about trying to split 
-     *  it up and make it easier to read, but I opted instead to just put it all
-     *  in this one function to avoid making further abstractions.
-     */
+    
     if (uart_update(port->uart) == UART_RX_FAIL) {
         return;
     }
@@ -504,19 +568,17 @@ void update_uart_port(uart_port_t* port) {
         uint8_t temp[RX_BUFFER_SIZE] = {0};
         uint32_t bytes_read =  fifo_peek_continuous(&port->uart->rx_fifo, temp, port->uart->unread_bytes, sizeof(temp));
         com_packet_result_t result = com_packet_parse(port->cpacket,temp,bytes_read);
-        if(result.type == COM_PACKET_FALSE)	{
+        if(false==com_packet_is_valid_type(result.type))	{
         	return;
         }
+        fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
         com_addr_t recv_addr = port->cpacket->src_addr;
 
         if(port->cpacket->dest_addr == dev_com_addr)    {
             switch(result.type)  {
               case COM_PACKET_NORMAL:
-                fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
-                send_ack(recv_addr,port->uart);
                 break;
               case COM_PACKET_CMD:
-                  fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
                   switch(com_packet_get_cmd(port->cpacket)) {
                       case CMD_CDR_EN:
                           send_ack(recv_addr,port->uart);
@@ -525,29 +587,36 @@ void update_uart_port(uart_port_t* port) {
                           send_ack(recv_addr,port->uart);
                           break;
                       case CMD_GET_POS:
-                          if(port->cpacket->payload[1] == axis_thrust)    {
+                          if(port->cpacket->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
                               uint8_t pos[sizeof(int16_t)+1] = {0};
-                              pos[0] = axis_thrust;
-                              memcpy(&pos[1], &collective_data.report.thrust, sizeof(collective_data.report.thrust));
+                              pos[COM_PACKET_AXIS_OFFSET] = axis_thrust;
+                              memcpy(&pos[COM_PACKET_DATA_OFFSET], &collective_data.report.thrust, sizeof(collective_data.report.thrust));
                               com_packet_create_special(special_packet, recv_addr, COM_PACKET_POS, pos, sizeof(pos));
+                              pending_cmd.retries_remaining = UART_TX_ATTEMPS;
+                              pending_cmd.sent_time = HAL_GetTick();
+                              pending_cmd.is_pending = true;
                               uart_write_packet(port->uart, special_packet);
                           }
                           break;
                       case CMD_GET_CAL: {
-                          if(port->cpacket->payload[1] == axis_thrust)  {
+                          if(port->cpacket->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)  {
                               uint8_t tmp[sizeof(axis_calibration_factors_t)+1] = {0};
-                              tmp[0] = axis_thrust;
-                              memcpy(&tmp[1],&thrust_calibrations,sizeof(axis_calibration_factors_t));
+                              tmp[COM_PACKET_AXIS_OFFSET] = axis_thrust;
+                              memcpy(&tmp[COM_PACKET_DATA_OFFSET],&thrust_calibrations,sizeof(axis_calibration_factors_t));
                               com_packet_create_special(special_packet, recv_addr, COM_PACKET_CAL_FACTOR, tmp, sizeof(tmp));
+                              pending_cmd.retries_remaining = UART_TX_ATTEMPS;
+                              pending_cmd.sent_time = HAL_GetTick();
+                              pending_cmd.is_pending = true;
                               uart_write_packet(port->uart, special_packet);
                           }
                           break;
                       }
                       case CMD_SET_CAL: {
-                          if(port->cpacket->payload_length - port->cpacket->padding - 2 >= sizeof(axis_calibration_factors_t))    {
+                            int32_t cal_size = port->cpacket->payload_length  - port->cpacket->padding - COM_PACKET_CAL_HEADER_SIZE;
+                          if(cal_size == (int32_t)sizeof(axis_calibration_factors_t))    {
                               axis_calibration_factors_t new_cal;
-                              memcpy(&new_cal, &port->cpacket->payload[2], sizeof(axis_calibration_factors_t));
-                              if(true == verify_calibration(&new_cal) && port->cpacket->payload[1] == axis_thrust)  {
+                              memcpy(&new_cal, &port->cpacket->payload[COM_PACKET_CMD_DATA_OFFSET], sizeof(axis_calibration_factors_t));
+                              if(true == verify_calibration(&new_cal) && port->cpacket->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)  {
                                   memcpy(&thrust_calibrations, &new_cal, sizeof(axis_calibration_factors_t));
                                   save_calibration(axis_thrust,(uint8_t*)&thrust_calibrations, sizeof(axis_calibration_factors_t));
                                   send_ack(recv_addr,port->uart);
@@ -575,11 +644,10 @@ void update_uart_port(uart_port_t* port) {
                   }
                       break;
                   case COM_PACKET_ACK:
-                      fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
-                      com_packet_clear(port->cpacket);
+                      pending_cmd.is_pending = false;
+                      
                       break;
                   case COM_PACKET_NACK:
-                      fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
                       uart_write_packet(port->uart, port->lpacket);
                       break;
                   default:
@@ -587,124 +655,20 @@ void update_uart_port(uart_port_t* port) {
                 }
         }
         else if (port->cpacket->dest_addr == COM_ADDR_PEDAL)   {
-            fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
             uart_write_packet(uart_cyclic, port->cpacket);
 
         }
         else if (port->cpacket->dest_addr == COM_ADDR_CYCLIC)   {
-            fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
             uart_write_packet(uart_cyclic, port->cpacket);
 
         }
         else if (port->cpacket->dest_addr == COM_ADDR_CTRL)    {
-            fifo_push_read_index(&port->uart->rx_fifo, result.bytes_consumed);
             uart_write_packet(uart_console, port->cpacket);
         }
         memcpy(port->lpacket, port->cpacket, sizeof(com_packet_t));
     }
 }
-/*
-void update_uart_cyclic(void)   {
-
-  uart_update(uart_cyclic);
-  if (uart_cyclic->unread_bytes > 0 )  {
-      uint8_t temp[RX_BUFFER_SIZE] = {0};
-      uint32_t bytes_read =  fifo_peek_continuous(&uart_cyclic->rx_fifo, temp, uart_cyclic->unread_bytes, sizeof(temp));
-      packet_type_t result = com_packet_parse(cur_packet,temp,bytes_read); 
-      com_addr_t recv_addr = cur_packet->src_addr;
-      switch(result)  {
-          case COM_PACKET_FALSE:
-              break;
-          case COM_PACKET_NORMAL:
-              fifo_push_read_index(&uart_cyclic->rx_fifo, bytes_read);
-              send_ack(recv_addr);
-              break;
-          case COM_PACKET_CMD:
-              fifo_push_read_index(&uart_cyclic->rx_fifo, bytes_read);
-              switch(com_packet_get_cmd(cur_packet)) {
-                  case CMD_CDR_EN:
-                      send_ack(recv_addr);
-                      break;
-                  case CMD_CDR_DS:
-                      send_ack(recv_addr);
-                      break;
-                  case CMD_GET_POS:
-                      send_report(recv_addr);
-                      break;
-                  case CMD_GET_CAL: {
-                      axis_t axis = cur_packet->payload[2];
-                      uint8_t tmp[sizeof(axis_calibration_factors_t)+1] = {0};
-                      switch(axis)  {
-                          case axis_thrust:    {
-                              tmp[0] = axis_thrust;
-                              memcpy(&tmp[1],&thrust_calibrations,sizeof(axis_calibration_factors_t));
-                              break;
-                          }
-                          default:
-                              break;
-                      }
-                      com_packet_create_special(special_packet, recv_addr, COM_PACKET_CAL_FACTOR, tmp, sizeof(tmp));
-                      uart_write_packet(uart_cyclic, special_packet);
-                      break;
-                  }
-                  case CMD_SET_CAL: {
-                      axis_t axis = cur_packet->payload[2];
-                      if(cur_packet->payload_length - cur_packet->padding - 1 >= sizeof(axis_calibration_factors_t))    {
-                          axis_calibration_factors_t new_cal;
-                          memcpy(&new_cal, &cur_packet->payload[2], sizeof(axis_calibration_factors_t));
-                          if(true == verify_calibration(&new_cal))  {
-                              switch(axis) {
-                                  case axis_thrust:
-                                      memcpy(&thrust_calibrations, &new_cal, sizeof(axis_calibration_factors_t));
-                                      save_calibration(axis_thrust,(uint8_t*)&thrust_calibrations, sizeof(axis_calibration_factors_t));
-                                      break;
-                                  default:
-                                      break;
-                              }
-                              send_ack(recv_addr);
-                          }
-                          else  {
-                              send_nack(recv_addr);
-                          }
-                      }
-                      else  {
-                          send_nack(recv_addr);
-                      }
-                      break;
-                  }
-                  case CMD_STEP_ON:
-                      stepper_master_enable(&thrust_motor);
-                      send_ack(recv_addr);
-                      break;
-                  case CMD_STEP_OFF:
-                      stepper_master_disable(&thrust_motor);
-                      send_ack(recv_addr);
-                      break;
-                  case CMD_GET_DEVS:
-                      break;
-                  case CMD_BAD_CMD:
-                      break;
-                  default:
-                      break;
-              }
-              // handle the command
-              break;
-          case COM_PACKET_ACK:
-              fifo_push_read_index(&uart_cyclic->rx_fifo, bytes_read);
-              com_packet_clear(prev_packet);
-              break;
-          case COM_PACKET_NACK:
-              fifo_push_read_index(&uart_cyclic->rx_fifo, bytes_read);
-              uart_write_packet(uart_cyclic, prev_packet);
-              break;
-          default:
-              break;
-      }
-
-  }
-}
 */
-
 void update_stepper(void)   {
     if(MAG_REL_PRESSED(collective_data.report.buttons))  {
             stepper_disable(&thrust_motor);
@@ -715,26 +679,9 @@ void update_stepper(void)   {
 }
 
 void send_report(com_addr_t addr)  {
-    if(addr == COM_ADDR_CYCLIC)	{
-    	com_packet_clear(report_packet);
-    	com_packet_create(report_packet, addr, (uint8_t*)&collective_data.raw, sizeof(collective_data.raw));
-    	uart_write_packet(uart_cyclic, report_packet);
-    }
-    else if(addr == COM_ADDR_CTRL)	{
-    	com_packet_clear(report_packet);
-    	com_packet_create(report_packet, COM_ADDR_CTRL, (uint8_t*)&collective_data.raw, sizeof(collective_data.raw));
-    	uart_write_packet(uart_console, report_packet);
-    }
-}
-
-void send_ack(com_addr_t addr, uart_handle_t* uart)  {
-      com_packet_create_special(special_packet, addr, COM_PACKET_ACK,0,0);
-      uart_write_packet(uart, special_packet);
-}
-
-void send_nack(com_addr_t addr, uart_handle_t* uart)  {
-      com_packet_create_special(special_packet, addr, COM_PACKET_NACK,0,0);
-      uart_write_packet(uart, special_packet);
+    com_packet_t temp_packet;
+    com_packet_create(&temp_packet, addr, (uint8_t*)&collective_data.raw, sizeof(collective_data.raw));
+    com_port_send(cp_config.get_addr_port(addr), &temp_packet);
 }
 
 void calibration_routine(void)	{

@@ -208,8 +208,7 @@ list-objects:
 	@for f in $(ALL_TOP_OBJS); do echo "  $$f"; done
 
 flash: all
-	@echo "Flashing device..."
-	STM32_Programmer_CLI -c port=SWD -w $(ELF) -v -rst
+	$(Q)bash $(DISCO_DIR)/scripts/flash.sh $(ELF) collective
 
 compdb:
 	@echo "Performing clean build"

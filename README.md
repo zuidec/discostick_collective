@@ -25,10 +25,17 @@ arm-none-eabi-objdump -d build/discostick_collective.elf | grep -c 'bkpt.*0x00ab
 git submodule update --init --recursive
 
 make -j20      # build, prints flash/RAM use
-make flash     # build and flash over ST-Link (needs STM32_Programmer_CLI)
+make flash     # build and flash the collective (needs STM32_Programmer_CLI)
 make compdb    # clean build that writes compile_commands.json (needs bear)
 make V=1       # show the full compiler commands
 ```
+
+`make flash` finds the collective by its chip's unique ID, so other ST-Links can
+stay connected. A replacement board has to be added to
+`Drivers/discostick_common/scripts/boards.conf` first.
+
+Settings for the common library, such as the flash chip and logging, are in
+`discostick_config.h`.
 
 New source files have to be added to the lists in the `Makefile`.
 

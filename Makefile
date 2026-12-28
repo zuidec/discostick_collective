@@ -27,6 +27,7 @@ COMMON_FLAGS := $(MCU_FLAGS) $(DEFS) -std=gnu11 -g3 -O0 -ffunction-sections -fda
 # 'make -C Drivers/discostick_common', which changes directory before
 # these get used -- relative paths would resolve against the wrong cwd.
 PROJECT_INCLUDES := \
+	-I$(abspath .) \
 	-I$(abspath Core/Inc) \
 	-I$(abspath Drivers/STM32F4xx_HAL_Driver/Inc) \
 	-I$(abspath Drivers/STM32F4xx_HAL_Driver/Inc/Legacy) \

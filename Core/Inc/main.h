@@ -157,8 +157,6 @@ void Error_Handler(void);
 #define GPIOE_OFFSET                (1)
 #define MAG_REL_PRESSED(x)          (x & 0x00010000)
 
-#define RX_BUFFER_SIZE      (1024)
-#define UART_BUFFER_SIZE RX_BUFFER_SIZE
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus

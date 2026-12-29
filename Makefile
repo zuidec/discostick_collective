@@ -8,6 +8,11 @@ Q := @
 MAKEFLAGS += --no-print-directory
 endif
 
+# Build in parallel by default, one job per CPU core. An explicit -j wins.
+ifeq ($(filter -j%,$(MAKEFLAGS)),)
+MAKEFLAGS += -j$(shell nproc)
+endif
+
 # Set toolchain location here
 TOOLCHAIN ?= $(HOME)/.local/opt/arm-gnu-toolchain-14.2.rel1-x86_64-arm-none-eabi/bin
 export PATH := $(TOOLCHAIN):$(PATH)

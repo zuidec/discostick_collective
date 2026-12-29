@@ -52,17 +52,11 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-/*
-typedef struct uart_port_t  {
-    uart_handle_t* uart;
-    com_packet_t* cpacket;
-    com_packet_t* lpacket;
-} uart_port_t;
-*/
 union collective_data_t	{
 	collective_report_t report;
 	uint16_t raw[3];
 } collective_data;
+
 const uint8_t dev_com_addr = COM_ADDR_COLL;
 /* USER CODE END PTD */
 
@@ -94,10 +88,10 @@ uart_handle_t *uart_cyclic, *uart_log, *uart_console = (uart_handle_t*)NULL;
 com_port_t cyclic_port, console_port;
 
 //Callback declarations
-com_response_t command_cb(com_packet_t* cmd, com_packet_t* reply); 
+com_response_t command_cb(com_packet_t* command, com_packet_t* reply); 
 com_port_t* port_addr_cb(com_addr_t addr);
 const com_port_cfg_t cp_config = { 
-    .addr = COM_ADDR_COLL,
+    .addr = dev_com_addr,
     .get_addr_port = port_addr_cb,
     .command_cb = command_cb,
     .receive_cb = NULL
@@ -504,9 +498,9 @@ com_response_t command_cb(com_packet_t* command, com_packet_t* reply)  {
     switch(com_packet_get_cmd(command)) {
         case CMD_GET_POS:
             if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
-                uint8_t pos[sizeof(int16_t)+1] = {0};
+                uint8_t pos[sizeof(collective_data.raw)+sizeof(uint8_t)] = {0};
                 pos[COM_PACKET_AXIS_OFFSET] = axis_thrust;
-                memcpy(&pos[COM_PACKET_DATA_OFFSET], &collective_data.report.thrust, sizeof(collective_data.report.thrust));
+                memcpy(&pos[COM_PACKET_DATA_OFFSET], &collective_data.raw, sizeof(collective_data.raw));
                 com_packet_create_special(reply, recv_addr, COM_PACKET_POS, pos, sizeof(pos));
                 response = COM_RESP_REPLY;
             }

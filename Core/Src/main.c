@@ -376,7 +376,16 @@ void init_com_packets(void) {
 void init_filesystem(void)  {
     HAL_Delay(10); // Give flash module some time to come up
     spi_bus_init(&f_handle, &spi_ctx);
-    if(init_flashfs(&f_handle)<0)	{
+    int32_t result = init_flashfs(&f_handle);
+    if(result==W25Q_ERR_BADID)  {
+        log_error("%sWrong flash chip or config. Cannot continue, halting execution.", LOG_PREFIX);
+        HARDFAULT_HANDLING_ASM();
+    }
+    else if(result==W25Q_ERR_TIMEOUT)  {
+        log_error("%sTimed out during flash init. Cannot continue, halting execution.", LOG_PREFIX);
+        HARDFAULT_HANDLING_ASM();
+    }
+    else if(result < 0)     {    
         log_error("%sFailed to initialize filesystem. It may need to be reformatted.\nReformat now? [y/n]:", LOG_PREFIX);
         uint8_t response[1] = {0};
         HAL_UART_AbortReceive(&huart3);

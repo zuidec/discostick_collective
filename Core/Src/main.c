@@ -460,6 +460,7 @@ void init_collective_input(void)	{
       else  {
           log_info("%sLoaded thrust calibration file",LOG_PREFIX);
           set_calibration(&thrust_calibrations, cal_factor, sizeof(cal_factor));
+          log_info("%sThrust calibration: min %d, max %d, zero %d", LOG_PREFIX,thrust_calibrations.physical_min, thrust_calibrations.physical_max, thrust_calibrations.zero);
           thrust_calibrations.is_symmetric    = 0;
           thrust_calibrations.logical_min     = 0;
           thrust_calibrations.logical_max     = 2048;
@@ -507,9 +508,10 @@ com_response_t command_cb(com_packet_t* command, com_packet_t* reply)  {
     switch(com_packet_get_cmd(command)) {
         case CMD_GET_POS:
             if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
-                uint8_t pos[sizeof(collective_data.raw)+sizeof(uint8_t)] = {0};
+                uint16_t raw = adc_buffer[0];
+                uint8_t pos[sizeof(raw)+sizeof(uint8_t)] = {0};
                 pos[COM_PACKET_AXIS_OFFSET] = axis_thrust;
-                memcpy(&pos[COM_PACKET_DATA_OFFSET], &collective_data.raw, sizeof(collective_data.raw));
+                memcpy(&pos[COM_PACKET_DATA_OFFSET], &raw, sizeof(raw));
                 com_packet_create_special(reply, recv_addr, COM_PACKET_POS, pos, sizeof(pos));
                 response = COM_RESP_REPLY;
             }
@@ -528,9 +530,12 @@ com_response_t command_cb(com_packet_t* command, com_packet_t* reply)  {
             if(cal_size == (int32_t)sizeof(axis_calibration_factors_t) && command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust)    {
                 axis_calibration_factors_t new_cal;
                 memcpy(&new_cal, &command->payload[COM_PACKET_CMD_DATA_OFFSET], sizeof(axis_calibration_factors_t));
-                if(true == verify_calibration(&new_cal))  {
-                    memcpy(&thrust_calibrations, &new_cal, sizeof(axis_calibration_factors_t));
-                    save_calibration(axis_thrust,(uint8_t*)&thrust_calibrations, sizeof(axis_calibration_factors_t));
+                if(true == verify_calibration(&new_cal) && save_calibration(axis_thrust,(uint8_t*)&new_cal, sizeof(axis_calibration_factors_t)) >=0 )   {
+                    __disable_irq();
+                    thrust_calibrations = new_cal;
+                    input_filter_set_alpha(&thrust_filter, new_cal.alpha);
+                    __enable_irq();
+                    log_info("%sNew thrust calibration saved: min %d, max %d", LOG_PREFIX, new_cal.physical_min, new_cal.physical_max);
                     response = COM_RESP_ACK;
                 }
             }

@@ -513,9 +513,10 @@ com_response_t command_cb(com_packet_t* command, com_packet_t* reply) {
             break;
         case CMD_GET_CAL:
             if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust) {
-                uint8_t tmp[sizeof(axis_calibration_factors_t) + 1] = {0};
+                uint8_t tmp[sizeof(axis_calibration_factors_t) + 2] = {0};
                 tmp[COM_PACKET_AXIS_OFFSET] = axis_thrust;
                 memcpy(&tmp[COM_PACKET_DATA_OFFSET], &thrust_calibrations, sizeof(axis_calibration_factors_t));
+                tmp[COM_PACKET_DATA_OFFSET + sizeof(axis_calibration_factors_t)] = thrust_motor.master_enable;
                 com_packet_create_special(reply, recv_addr, COM_PACKET_CAL_FACTOR, tmp, sizeof(tmp));
                 response = COM_RESP_REPLY;
             }

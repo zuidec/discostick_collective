@@ -101,7 +101,7 @@ const com_port_cfg_t cp_config = {
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc);
+//void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc);
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim);
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin);
 
@@ -204,6 +204,7 @@ int main(void) {
     }
 
     HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buffer, NUM_ADC_CHANNEL);
+    __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT);
     HAL_TIM_Base_Start(&htim8);
     HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
 
@@ -289,10 +290,11 @@ void SystemClock_Config(void) {
 }
 
 /* USER CODE BEGIN 4 */
+/*
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc) {
     collective_data.report.thrust = input_filter_update(&thrust_filter, (float)apply_calibration(&thrust_calibrations, adc_buffer[0]));
 }
-
+*/
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     switch(GPIO_Pin) {
         case SW_CAL_Pin:
@@ -469,6 +471,7 @@ void init_collective_input(void) {
 }
 
 void update_collective_input(void) {
+    collective_data.report.thrust = input_filter_update(&thrust_filter, (float)apply_calibration(&thrust_calibrations, adc_buffer[0]));
     collective_data.report.buttons = 0;
     // Used GPIOs are sequential, this bitshifts the used pins from each port
     // into a single variable, 25 bits in total resulting in the following:

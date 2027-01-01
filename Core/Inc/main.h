@@ -141,9 +141,7 @@ void Error_Handler(void);
 #define NUM_ADC_CHANNEL             (1)
 #define NUM_AXIS                    (1)
 #define UINT16_T_MAX				(65536)
-#define THRUST_ALPHA 				(0.3f)
 #define THRUST_BUTTON_MASK			((uint32_t)0x001FEFFFF)
-#define AXIS_RANGE					(2048)
 #define SAMPLE_TIME_MS              (3)
 
 //                                    00000000 00000000 00000000 00000000

@@ -34,20 +34,22 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "logger.h"
 // #include "fault_log.h"
+#include "axis_control.h"
+#include "axis_device.h"
+#include "board.h"
+#include "bus.h"
 #include "com_packet.h"
 #include "com_port.h"
-#include "stepper.h"
-#include "axis_control.h"
-#include "input_filter.h"
 #include "lfs_conf.h"
-#include "dev_id_strings.h"
-#include "uart.h"
-#include "bus.h"
+#include "logger.h"
 #include "spi_bus.h"
+#include "stepper.h"
+#include "uart.h"
 
 #define LOG_PREFIX "[thrust]"
+#define CONFIG_FILENAME "thrust_config"
+#define AXIS_NAME "thrust"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -78,8 +80,6 @@ volatile bool IRQ_Calibrate_Flag;
 volatile bool IRQ_UART_Flag;
 volatile uint32_t cdr_debounce_timer = 0;
 
-axis_calibration_factors_t thrust_calibrations = {0};
-input_filter_t thrust_filter;
 stepper_handle_t thrust_motor;
 bus_t f_handle;
 spi_bus_ctx_t spi_ctx = {&hspi1, (void*)FLASH_CS_GPIO_Port, (uint16_t)FLASH_CS_Pin, 500};
@@ -88,25 +88,30 @@ uart_handle_t *uart_cyclic, *uart_log, *uart_console = (uart_handle_t*)NULL;
 com_port_t cyclic_port, console_port;
 
 // Callback declarations
-com_response_t command_cb(com_packet_t* command, com_packet_t* reply);
-com_port_t* port_addr_cb(com_addr_t addr);
+static com_response_t command_cb(com_packet_t* command, com_packet_t* reply);
+static com_port_t* port_addr_cb(com_addr_t addr);
 const com_port_cfg_t cp_config = {
     .addr = dev_com_addr,
     .get_addr_port = port_addr_cb,
     .command_cb = command_cb,
     .receive_cb = NULL};
 
+axis_device_t thrust = {
+    .axis = axis_thrust,
+    .adc_raw = adc_buffer,
+    .calibration = {0},
+    .config_filename = CONFIG_FILENAME,
+    .filter = {0},
+    .motor = &thrust_motor,
+    .name = AXIS_NAME };
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-//void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc);
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim);
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin);
 
-void panic(void);
-static void print_boot_msg(void);
 uint32_t crc_cb(uint32_t* buffer, uint32_t size);
 
 void init_gpio_state(void);
@@ -121,7 +126,6 @@ void update_stepper(void);
 void send_report(com_addr_t);
 
 void calibration_routine(void);
-void calibrate_axis(axis_calibration_factors_t* cal, volatile uint16_t* adc_buf);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -172,6 +176,7 @@ int main(void) {
     MX_TIM11_Init();
     /* USER CODE BEGIN 2 */
     print_boot_msg();
+    log_info("%sHAL initialization complete", LOG_PREFIX);
     uart_cyclic = &uart_4;
     uart_log = &uart_3;
     uart_console = &uart_2;
@@ -183,7 +188,7 @@ int main(void) {
             uart_deinit(uart_console);
             uart_log = NULL;
             log_error("%sFailed to initialize console UART", LOG_PREFIX);
-            panic();
+            panic(LED_4_GPIO_Port,LED_4_Pin);
         }
     }
     if(UART_OK != uart_init(uart_log, &huart3)) {
@@ -192,14 +197,14 @@ int main(void) {
             uart_deinit(uart_log);
             uart_log = NULL;
             log_error("%sFailed to initialize log UART", LOG_PREFIX);
-            panic();
+            panic(LED_4_GPIO_Port,LED_4_Pin);
         }
     }
     if(UART_OK != uart_init(uart_cyclic, &huart4)) {
         uart_deinit(uart_cyclic);
         if(UART_OK != uart_init(uart_cyclic, &huart4)) {
             log_error("%sFailed to initialize cyclic UART", LOG_PREFIX);
-            panic();
+            panic(LED_4_GPIO_Port,LED_4_Pin);
         }
     }
 
@@ -290,11 +295,7 @@ void SystemClock_Config(void) {
 }
 
 /* USER CODE BEGIN 4 */
-/*
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc) {
-    collective_data.report.thrust = input_filter_update(&thrust_filter, (float)apply_calibration(&thrust_calibrations, adc_buffer[0]));
-}
-*/
+
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     switch(GPIO_Pin) {
         case SW_CAL_Pin:
@@ -327,39 +328,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef* htim) {
     }
 }
 
-void panic(void) {
-    // fault_log_flush();
-    uint64_t time = HAL_GetTick();
-    while(1) {
-        while(HAL_GetTick() - time < 250) {
-            ;
-            ;
-        }
-        if(HAL_GetTick() - time > 500) {
-            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
-            time = HAL_GetTick();
-        }
-    }
-}
-
-static void print_boot_msg(void) {
-    log_printf("\n");
-    log_printf("\033[0;37mBooting from internal flash...\n");
-    uint32_t uuid[3] = {HAL_GetUIDw0(), HAL_GetUIDw1(), HAL_GetUIDw2()};
-    uint32_t devid = HAL_GetDEVID();
-    log_printf("\033[0;37mDevice family: %s, Device revision: 0x%04x\n", get_stm32_family_str((uint16_t)(devid & 0x0FFF)), (uint16_t)((devid >> 16) & 0xFFFF));
-    log_printf("\033[0;37mDevice UID: %lu%lu%lu\n", uuid[0], uuid[1], uuid[2]);
-    RCC_ClkInitTypeDef clk;
-    uint32_t flashLatency;
-    HAL_RCC_GetClockConfig(&clk, &flashLatency);
-    uint32_t sysclk = HAL_RCC_GetSysClockFreq();
-    uint32_t hclk = HAL_RCC_GetHCLKFreq();
-    uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
-    uint32_t pclk2 = HAL_RCC_GetPCLK2Freq();
-    log_printf("\033[0;37msysclk: %lu, hclk: %lu, pclk1: %lu, pclk2: %lu, flash_latency: %lu\n",
-               sysclk, hclk, pclk1, pclk2, flashLatency);
-    log_info("%sHAL initialization complete", LOG_PREFIX);
-}
 
 uint32_t crc_cb(uint32_t* buffer, uint32_t size) {
     return HAL_CRC_Calculate(&hcrc, buffer, size);
@@ -434,44 +402,15 @@ void init_steppers(void) {
 
 void init_collective_input(void) {
     collective_data.report.thrust = 0;
+    collective_data.report.buttons = 0;
 
-    thrust_calibrations.logical_min = 0;
-    thrust_calibrations.logical_max = AXIS_RANGE;
-    thrust_calibrations.is_symmetric = false;
-    uint8_t cal_factor[sizeof(axis_calibration_factors_t)];
-    int32_t result = load_calibration(axis_thrust, cal_factor, sizeof(cal_factor));
-    if(result == -2) { // LFS_ERR_NO_ENT defined in lfs.h
-        log_warning("%sNo entry when opening thrust calibration, attempting to create file now...", LOG_PREFIX);
-        result = save_calibration(axis_thrust, (uint8_t*)&cal_factor_template, sizeof(cal_factor_template));
-        if(result < 0) {
-            log_error("%sCreation of calibration file failed with error: %d", LOG_PREFIX, result);
-        }
-        else {
-            log_warning("%sSuccess!", LOG_PREFIX);
-            set_calibration(&thrust_calibrations, (uint8_t*)&cal_factor_template, sizeof(cal_factor_template));
-            input_filter_init(&thrust_filter, thrust_calibrations.alpha);
-        }
-    }
-    else if(result < 0) {
-        log_error("%sError opening thrust calibration", LOG_PREFIX);
-    }
-    else {
-        log_info("%sLoaded thrust calibration file", LOG_PREFIX);
-        set_calibration(&thrust_calibrations, cal_factor, sizeof(cal_factor));
-        log_info("%sThrust calibration: min %d, max %d, zero %d", LOG_PREFIX, thrust_calibrations.physical_min, thrust_calibrations.physical_max, thrust_calibrations.zero);
-        thrust_calibrations.is_symmetric = 0;
-        thrust_calibrations.logical_min = 0;
-        thrust_calibrations.logical_max = 2048;
-        thrust_calibrations.zero = thrust_calibrations.physical_min;
-        if(0.0f == thrust_calibrations.alpha) {
-            thrust_calibrations.alpha = THRUST_ALPHA;
-        }
-        input_filter_init(&thrust_filter, thrust_calibrations.alpha);
+    if(false == axis_calibration_load(&thrust)) {
+        log_warning("%sProblem with config load, check logs", LOG_PREFIX);
     }
 }
 
 void update_collective_input(void) {
-    collective_data.report.thrust = input_filter_update(&thrust_filter, (float)apply_calibration(&thrust_calibrations, adc_buffer[0]));
+    collective_data.report.thrust = axis_device_update(&thrust);
     collective_data.report.buttons = 0;
     // Used GPIOs are sequential, this bitshifts the used pins from each port
     // into a single variable, 25 bits in total resulting in the following:
@@ -481,7 +420,7 @@ void update_collective_input(void) {
     collective_data.report.buttons = (collective_data.report.buttons ^ THRUST_BUTTON_MASK);
 }
 
-com_port_t* port_addr_cb(com_addr_t addr) {
+static com_port_t* port_addr_cb(com_addr_t addr) {
     com_port_t* ret = NULL;
     switch(addr) {
         case COM_ADDR_CYCLIC:
@@ -497,67 +436,16 @@ com_port_t* port_addr_cb(com_addr_t addr) {
     return ret;
 }
 
-com_response_t command_cb(com_packet_t* command, com_packet_t* reply) {
+static com_response_t command_cb(com_packet_t* command, com_packet_t* reply) {
     com_response_t response = COM_RESP_NACK;
-    com_addr_t recv_addr = command->src_addr;
     switch(com_packet_get_cmd(command)) {
-        case CMD_GET_POS:
-            if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust) {
-                uint16_t raw = adc_buffer[0];
-                uint8_t pos[sizeof(raw) + sizeof(uint8_t)] = {0};
-                pos[COM_PACKET_AXIS_OFFSET] = axis_thrust;
-                memcpy(&pos[COM_PACKET_DATA_OFFSET], &raw, sizeof(raw));
-                com_packet_create_special(reply, recv_addr, COM_PACKET_POS, pos, sizeof(pos));
-                response = COM_RESP_REPLY;
-            }
-            break;
-        case CMD_GET_CAL:
-            if(command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust) {
-                uint8_t tmp[sizeof(axis_calibration_factors_t) + 2] = {0};
-                tmp[COM_PACKET_AXIS_OFFSET] = axis_thrust;
-                memcpy(&tmp[COM_PACKET_DATA_OFFSET], &thrust_calibrations, sizeof(axis_calibration_factors_t));
-                tmp[COM_PACKET_DATA_OFFSET + sizeof(axis_calibration_factors_t)] = thrust_motor.master_enable;
-                com_packet_create_special(reply, recv_addr, COM_PACKET_CAL_FACTOR, tmp, sizeof(tmp));
-                response = COM_RESP_REPLY;
-            }
-            break;
-        case CMD_SET_CAL: {
-            int32_t cal_size = command->payload_length - command->padding - COM_PACKET_CAL_HEADER_SIZE;
-            if(cal_size == (int32_t)sizeof(axis_calibration_factors_t) && command->payload[COM_PACKET_CMD_AXIS_OFFSET] == axis_thrust) {
-                axis_calibration_factors_t new_cal;
-                memcpy(&new_cal, &command->payload[COM_PACKET_CMD_DATA_OFFSET], sizeof(axis_calibration_factors_t));
-                if(true == verify_calibration(&new_cal) && save_calibration(axis_thrust, (uint8_t*)&new_cal, sizeof(axis_calibration_factors_t)) >= 0) {
-                    __disable_irq();
-                    thrust_calibrations = new_cal;
-                    input_filter_set_alpha(&thrust_filter, new_cal.alpha);
-                    __enable_irq();
-                    log_info("%sNew thrust calibration saved: min %d, max %d", LOG_PREFIX, new_cal.physical_min, new_cal.physical_max);
-                    response = COM_RESP_ACK;
-                }
-            }
-            break;
-        }
-        case CMD_STEP_ON:
-            stepper_master_enable(&thrust_motor);
-            response = COM_RESP_ACK;
-            break;
-        case CMD_STEP_OFF:
-            stepper_master_disable(&thrust_motor);
-            response = COM_RESP_ACK;
-            break;
         case CMD_GET_DEVS:
-        case CMD_GET_ALPHA:
-        case CMD_SET_ALPHA:
-            // todo
-            // MAKE SURE THIS BECOMES ACK ONCE WRITTEN!!!
-            response = COM_RESP_NACK;
-            break;
-        case CMD_BAD_CMD:
-            break;
         case CMD_CDR_EN:
         case CMD_CDR_DS:
-            // No action, just ACK
-            response = COM_RESP_ACK;
+            response = COM_RESP_NACK;
+            break;
+        default:
+            response = axis_device_command(&thrust, command, reply);
             break;
     }
     return response;
@@ -578,149 +466,67 @@ void send_report(com_addr_t addr) {
     com_port_send(cp_config.get_addr_port(addr), &temp_packet);
 }
 
-void calibration_routine(void) {
-    log_info("%sAxis calibration routine initiated. Beginning thrust calibration...", LOG_PREFIX);
-    calibrate_axis(&thrust_calibrations, &adc_buffer[0]);
+static void wait_for_ok(uint32_t blink_ms)  {
+    uint32_t time = HAL_GetTick();
+    while(HAL_GetTick() - time < 250) {
+        if(GPIO_PIN_RESET == HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin)) {
+            time = HAL_GetTick();
+        }
+    }
+    while(HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin)) {
+        if(HAL_GetTick() - time > blink_ms) {
+            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
+            time = HAL_GetTick();
+        }
+    }
+    HAL_GPIO_WritePin(LED_4_GPIO_Port, LED_4_Pin, GPIO_PIN_SET);
+}
+
+static void blink_leds(uint8_t blink_count)    {
+
+    HAL_GPIO_WritePin(LED_1_GPIO_Port, LED_1_Pin, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(LED_2_GPIO_Port, LED_2_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(LED_4_GPIO_Port, LED_4_Pin, GPIO_PIN_RESET);
+
+    uint32_t time = HAL_GetTick();
+    uint32_t blinks = 0;
+    while(blinks <blink_count*2) {
+        if(HAL_GetTick() - time >= 100)  {
+            HAL_GPIO_TogglePin(LED_1_GPIO_Port, LED_1_Pin);
+            HAL_GPIO_TogglePin(LED_2_GPIO_Port, LED_2_Pin);
+            HAL_GPIO_TogglePin(LED_3_GPIO_Port, LED_3_Pin);
+            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
+            time = HAL_GetTick();
+            blinks++;
+        }
+    }
 
     HAL_GPIO_WritePin(LED_1_GPIO_Port, LED_1_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LED_2_GPIO_Port, LED_2_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LED_4_GPIO_Port, LED_4_Pin, GPIO_PIN_SET);
-    uint64_t time = HAL_GetTick();
-    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_RESET);
-    while(HAL_GetTick() - time < 100) {
-        ;
-        ;
-    }
-    time = HAL_GetTick();
-    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_SET);
-    while(HAL_GetTick() - time < 100) {
-        ;
-        ;
-    }
-    time = HAL_GetTick();
-    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_RESET);
-    while(HAL_GetTick() - time < 100) {
-        ;
-        ;
-    }
-    time = HAL_GetTick();
-    HAL_GPIO_WritePin(LED_3_GPIO_Port, LED_3_Pin, GPIO_PIN_SET);
+}
 
-    log_info("%sCalibration complete, saving results...", LOG_PREFIX);
-    int32_t result = save_calibration(axis_thrust, (uint8_t*)&thrust_calibrations, sizeof(axis_calibration_factors_t));
-    if(result < 0) {
-        log_warning("%sFailed to save thrust calibration with error: %d", LOG_PREFIX, result);
-    }
-    else {
-        log_info("%sThrust calibration saved", LOG_PREFIX);
-    }
+void calibration_routine(void) {
+    log_info("%sAxis calibration routine initiated. Beginning thrust calibration...", LOG_PREFIX);
+    if(false == axis_device_calibration(&thrust, wait_for_ok))  {
+        log_warning("%sCalibration failed!", LOG_PREFIX);
 
-    log_info("%sCalibration routine complete!", LOG_PREFIX);
+    }
+    else    {
+        log_info("%sCalibration routine complete!", LOG_PREFIX);
+    }
+    blink_leds(3);
     IRQ_Calibrate_Flag = false;
 }
-
-void calibrate_axis(axis_calibration_factors_t* cal, volatile uint16_t* adc_buf) {
-
-    clear_calibration(cal);
-
-    uint64_t time = HAL_GetTick();
-    while(HAL_GetTick() - time < 250) {
-        ;
-        ;
-    }
-    while(HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin)) {
-        if(HAL_GetTick() - time > 500) {
-            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
-            time = HAL_GetTick();
-        }
-    }
-
-    int16_t val1 = (int16_t)adc_buf[0];
-    while(HAL_GetTick() - time < 50) {
-        ;
-        ;
-    }
-    int16_t val2 = (int16_t)adc_buf[0];
-    while(HAL_GetTick() - time < 50) {
-        ;
-        ;
-    }
-    int16_t val3 = (int16_t)adc_buf[0];
-
-    cal->physical_max = (val1 + val2 + val3) / 3;
-    time = HAL_GetTick();
-    while(HAL_GetTick() - time < 250) {
-        ;
-        ;
-    }
-    while(HAL_GPIO_ReadPin(SW_OK_GPIO_Port, SW_OK_Pin)) {
-        if(HAL_GetTick() - time > 150) {
-            HAL_GPIO_TogglePin(LED_4_GPIO_Port, LED_4_Pin);
-            time = HAL_GetTick();
-        }
-    }
-
-    val1 = (int16_t)adc_buf[0];
-    while(HAL_GetTick() - time < 5) {
-        ;
-        ;
-    }
-    val2 = (int16_t)adc_buf[0];
-    while(HAL_GetTick() - time < 5) {
-        ;
-        ;
-    }
-    val3 = (int16_t)adc_buf[0];
-
-    cal->physical_min = (val1 + val2 + val3) / 3;
-    recalculate_calibration(cal);
-    HAL_GPIO_WritePin(LED_4_GPIO_Port, LED_4_Pin, GPIO_PIN_SET);
-}
-
-/*
-void load_calibrations(axis_calibration_factors_t* cal[], uint8_t calibration_count)	{
-    uint8_t buffer_size = 0;
-    for(uint8_t i=0; i < calibration_count; i++)	{
-        buffer_size += CALIBRATION_FACTOR_SIZE;
-    }
-    uint8_t size_offset = buffer_size / calibration_count;
-    uint8_t data_buffer[buffer_size];
-
-    w25q16_read(&flash_handle, FLASH_CALIBRATION_ADDRESS, data_buffer, buffer_size);
-    for(uint8_t i=0; i< calibration_count; i++){
-        set_calibration(cal[i], &data_buffer[i*size_offset], size_offset);
-    }
-}
-
-void save_calibrations(axis_calibration_factors_t* cal[], uint8_t calibration_count)	{
-    uint8_t buffer_size = 0;
-    for(uint8_t i=0; i < calibration_count; i++)	{
-        buffer_size += CALIBRATION_FACTOR_SIZE;
-    }
-    uint8_t size_offset = buffer_size / calibration_count;
-    uint8_t data_buffer[buffer_size];
-
-    for(uint8_t i=0; i< calibration_count; i++){
-        get_calibration(cal[i], &data_buffer[i*size_offset], size_offset);
-    }
-
-    w25q16_sector_erase_4k(&flash_handle, FLASH_CALIBRATION_ADDRESS);
-    uint8_t busy_flag = w25q16_read_SR1(&flash_handle)&0x01;
-    uint64_t timer = HAL_GetTick();
-    while(busy_flag && HAL_GetTick()-timer<200)	{
-        busy_flag = w25q16_read_SR1(&flash_handle)&0x01;
-    }
-    w25q16_write(&flash_handle, FLASH_CALIBRATION_ADDRESS, data_buffer, buffer_size);
-}
-*/
 
 #define PUTCHAR_PROTOTYPE int __io_putchar(int ch)
 
 PUTCHAR_PROTOTYPE {
     /* Place your implementation of fputc here */
     /* e.g. write a character to the USART1 and Loop until the end of transmission */
-    HAL_UART_Transmit(&huart3, (uint8_t*)&ch, 1, 0xFFFF);
+    HAL_UART_Transmit(&huart3, (uint8_t*)&ch, 1, 0xFF);
 
     return ch;
 }

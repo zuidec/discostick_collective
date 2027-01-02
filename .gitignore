@@ -14,5 +14,5 @@
 *.list
 *.bak
 compile_commands.json
-Debug
-build/*
+/Debug/
+/build/
